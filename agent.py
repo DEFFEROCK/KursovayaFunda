@@ -1391,7 +1391,8 @@ def ask_agent(
     user_message,
     files=None,
     history=None,
-    progress_callback=None
+    progress_callback=None,
+    result_callback=None
 ):
 
     started = perf_counter()
@@ -1533,12 +1534,14 @@ def ask_agent(
     # ======================================
 
     result = analyze_lab(
-        user_message=user_message,
-        files=all_files,
-        history=history,
-        progress_callback=progress_callback
+    user_message,
+    all_files,
+    history,
+    progress_callback
     )
 
+    if result_callback is not None:
+        result_callback(result)
     answer = result["answer"]
 
     if repository_info:

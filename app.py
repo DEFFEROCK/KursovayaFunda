@@ -2,10 +2,20 @@ import streamlit as st
 
 from agent import ask_agent
 
+from database import (
+    init_db,
+    create_chat,
+    get_latest_chat,
+    load_messages,
+    save_message,
+    save_analysis_run,
+    rename_chat
+)
+
 
 # ==========================================
 # LABEXPERT | GRAPE TEAM
-# VERSION 1.3
+# VERSION 1.5
 # ==========================================
 
 st.set_page_config(
@@ -536,9 +546,20 @@ footer {
 # SESSION STATE
 # ==========================================
 
-if "messages" not in st.session_state:
+if "chat_id" not in st.session_state:
 
-    st.session_state.messages = []
+    init_db()
+
+    latest_chat = get_latest_chat()
+
+    if latest_chat is None:
+        st.session_state.chat_id = create_chat()
+    else:
+        st.session_state.chat_id = latest_chat["id"]
+
+    st.session_state.messages = load_messages(
+        st.session_state.chat_id
+    )
 
 
 # ==========================================
@@ -661,6 +682,8 @@ else:
         "Новый чат",
         icon=":material/add:"
     ):
+
+        st.session_state.chat_id = create_chat()
 
         st.session_state.messages = []
 
@@ -792,6 +815,30 @@ def create_progress(placeholder):
                     "Использую сохраненные "
                     "материалы GitHub"
                 )
+
+        # Внешняя документация MCP
+
+        if "[MCP]" in message:
+
+            if "Поиск" in message:
+
+                title = (
+                    "Получаю документацию Microsoft Learn"
+                )
+
+            elif "кеш" in message.lower():
+
+                title = (
+                    "Использую сохраненную документацию"
+                )
+
+            elif "Получено документов" in message:
+
+                title = "Документация получена"
+
+            elif "Ошибка" in message:
+
+                title = "Продолжаю локальную проверку"
 
         # Быстрый ответ
 
@@ -967,6 +1014,25 @@ if prompt is not None:
             "files": uploaded_files
         }
 
+        save_message(
+            chat_id=st.session_state.chat_id,
+            role="user",
+            content=user_text,
+            files=uploaded_files
+        )
+
+        if not st.session_state.messages:
+
+            title = user_text.strip()[:60]
+
+            if not title:
+                title = "Проверка лабораторной работы"
+
+            rename_chat(
+                st.session_state.chat_id,
+                title
+            )
+
         st.session_state.messages.append(
             user_message
         )
@@ -1013,7 +1079,11 @@ if (
                 history=(
                     st.session_state.messages[:-1]
                 ),
-                progress_callback=progress_callback
+                progress_callback=progress_callback,
+                result_callback=lambda result: save_analysis_run(
+                    st.session_state.chat_id,
+                    result
+                )
             )
 
         except Exception as error:
@@ -1036,6 +1106,14 @@ if (
             # Удаляем индикатор после завершения
 
             progress_placeholder.empty()
+
+    # Сохраняем ответ в SQLite
+
+    save_message(
+        chat_id=st.session_state.chat_id,
+        role="assistant",
+        content=response
+    )
 
     # Сохраняем ответ в истории текущей сессии
 
