@@ -1,34 +1,35 @@
-# Virtual environment
+# Python
 .venv/
 venv/
-
-# Python cache
 __pycache__/
 *.pyc
-.pytest_cache/
-
-# Environment and secrets
-.env
-.env.*
-!.env.example
-
-# macOS
-.DS_Store
 
 # IDE
 .idea/
 
+# Environment and secrets
+.env
+*.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+
 # Databases
 *.db
-*.db-wal
-*.db-shm
-*.db-journal
 *.sqlite
 *.sqlite3
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
 
-# Backups
+# Backups and temporary files
 *_backup.py
-agent_v12_backup.py
-
-# Logs
 *.log
+*.tmp
+*.zip
+.DS_Store

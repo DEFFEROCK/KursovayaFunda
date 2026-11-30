@@ -16,19 +16,20 @@ from mcp_client import run_mcp_tool
 
 from quality_control import (
     parse_agent_json,
-    normalize_status,
     format_final_answer,
-    calculate_custom_grade
+    finalize_report,
+    resolve_rubric,
+    verify_rubric_reference
 )
 
 
 # ==========================================
 # LABEXPERT | GRAPE TEAM
-# VERSION 1.6.1
+# VERSION 1.6.4
 # QUALITY & PERFORMANCE EDITION
 # ==========================================
 
-VERSION = "1.6.1"
+VERSION = "1.6.4"
 MODEL = "qwen3:8b"
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -177,264 +178,172 @@ REVIEW_RULES = """
 
 
 ANALYST_PROMPT = """
-Твоя роль — Analyst.
-
-Извлеки факты из задания.
-
-Заполни поля JSON:
-
-language — язык программирования.
-goal — цель работы.
-main_requirement — основное требование.
-requirements — обязательные требования.
-criteria — критерии преподавателя.
-custom_criteria — предоставлены ли критерии.
-missing_information — недостающие материалы.
-
-Если критерии не предоставлены:
-custom_criteria=false, criteria="".
-
-Если критерии предоставлены, сохрани каждый
-критерий, его максимальный балл и общий максимум,
-если он явно указан преподавателем.
-
-Если условие задания неизвестно,
-не придумывай его.
-
-README не является подтвержденным заданием.
-
-Не выставляй оценку.
-Не проверяй реализацию подробно.
-Не предлагай исправления.
-
-Ответ только в формате JSON.
-Пиши кратко и на русском языке.
+Твоя роль — Analyst. Извлеки условие и границы задачи, выдели
+обязательные требования и предоставленные исходники. task_ref и
+implementation_refs должны содержать дословные цитаты из видимых
+источников S1, S2 и т. д. Справка MCP, история без метки S и служебные
+подписи источниками не являются. При отсутствии условия верни task_ref=null.
+В missing_information перечисли конкретные пробелы, отметь препятствующие
+оценке как required=true только если без материала нельзя подтвердить вывод.
+Отсутствие дополнительных примеров, границ, комментариев или формального
+заголовка к имеющемуся условию само по себе не делает проверку невозможной.
+Для обязательного пробела назови отсутствующий фрагмент и зависимый вывод.
+task_ref указывает на доступное основное требование, даже если оно дано
+одной фразой и без подробного формального описания.
+Если видишь критерии преподавателя, укажи rubric_ref с дословной цитатой.
+Не выставляй баллы и не переписывай исходный код.
 """
 
+FACTS_PROMPT = """
+Предложи статус по SKILL.md и укажи main_outcome: met, partly_met, not_met
+или undetermined. main_evidence содержит task, implementation и explanation:
+сошлись на условие и реализацию дословными цитатами и поясни наблюдаемый вывод.
+При неопределённости допустимы null для недостающих ссылок.
+Если нет проверяемой цитаты условия или реализации, укажи UNKNOWN и
+undetermined. Считай замечанием нарушение конкретного требования из условия.
+Укажи findings с уникальными id. В каждом замечании приведи условие, фрагмент
+реализации и последствие. main_blocker означает, что основной результат
+не достигается или используется безусловно недопустимая основная операция.
+main_subset означает сбой на части допустимых входов: приведи failing_case,
+working_case и domain с дословной ссылкой на область допустимых входов.
+Прежде чем выбрать COMPLETE, статически проследи начальное значение
+и результат на существенно разных допустимых входах, например на границе
+диапазона знаков или длины из условия.
+Для других видов эти три поля могут быть null. minor — небольшое нарушение
+обязательного требования; optional и outside_domain балл не снижают.
+Вычитание вместо суммы и безусловный выход за границы вектора при основной
+операции — FAILED. Ошибка только на отрицательных списках при рабочем
+результате для смешанных — PARTIAL. Если гарантирован непустой список,
+отсутствие обработки пустого списка не является ошибкой.
+Назови отсутствующую часть, если вывод зависит от невидимого определения.
+Не выдумывай результаты запуска. Используй короткие дословные цитаты,
+одно предложение пояснения и одно замечание на нарушение. Не повторяй
+текст задания целиком. Ответ только JSON по схеме.
+"""
 
 EVALUATOR_PROMPT = """
-Твоя роль — Evaluator.
-
-Проверь исходное задание и код.
-Перепроверь факты Analyst.
-
-Заполни поля JSON:
-
-compliance — соответствие требованиям.
-errors — подтвержденные ошибки и их причины.
-recommendations — способы исправления.
-status — статус выполнения по SKILL.md.
-justification — обоснование статуса.
-
-Допустимые статусы:
-
-COMPLETE — все требования выполнены.
-
-MINOR — основная задача выполнена,
-есть незначительные недостатки.
-
-PARTIAL — решение корректно лишь для части
-допустимых случаев.
-
-FAILED — основная операция реализована неверно
-или ожидаемый результат не гарантирован.
-
-UNKNOWN — недостаточно информации.
-
-Если вместо сложения выполняется вычитание,
-основная операция неверна: FAILED.
-
-Если основной результат получается через
-недопустимый индекс вектора: FAILED.
-
-Различай синтаксические, логические ошибки,
-ошибки выполнения и неопределенное поведение.
-
-Проверяй только допустимые входные данные.
-
-Если список по условию непустой,
-отсутствие проверки пустого списка
-не является ошибкой.
-
-Не штрафуй за необязательные улучшения.
-Не придумывай ошибки и результаты запуска.
-
-Не выставляй стандартную числовую оценку.
-
-Ответ только в формате JSON.
-Пиши кратко и на русском языке.
-"""
-
+Твоя роль — Evaluator. Перепроверь факты Analyst по видимым материалам.
+""" + FACTS_PROMPT
 
 REVIEWER_PROMPT = """
-Твоя роль — Reviewer.
-
-Независимо перепроверь задание,
-код и отчеты предыдущих агентов.
-
-Заполни все поля JSON по схеме:
-
-summary — информация о работе.
-compliance — соответствие требованиям.
-errors — подтвержденные ошибки.
-recommendations — способы исправления.
-status — статус выполнения.
-custom_criteria — наличие критериев преподавателя.
-criteria_scores — разбивка баллов.
-justification — обоснование.
-
-Допустимые статусы:
-
-COMPLETE, MINOR, PARTIAL, FAILED, UNKNOWN.
-
-Вычитание вместо сложения или выход за границы
-вектора при основной операции: FAILED.
-
-Ошибка на части допустимых входов: PARTIAL.
-
-Недостаточно материалов: UNKNOWN.
-
-При FAILED не утверждай, что основное
-требование выполнено.
-
-При PARTIAL указывай точные случаи ошибки.
-
-Проверяй только допустимые входные данные.
-
-Выход за границы вектора не является
-синтаксической ошибкой.
-
-Отсутствие at() или back() само по себе
-не является ошибкой.
-
-Не придумывай требования.
-Не штрафуй за необязательные улучшения.
-
-При наличии балльных критериев преподавателя
-заполни criteria_scores.
-
-Каждый элемент содержит:
-
-name — название критерия.
-earned — начисленные баллы.
-maximum — максимальные баллы.
-reason — обоснование.
-
-Перенеси каждый критерий и его максимум
-из исходного задания.
-
-Начисляй баллы независимо от статуса.
-
-Пример:
-
-Ввод двух чисел — 2 балла.
-Вычисление суммы — 8 баллов.
-
-Если ввод правильный, но вместо сложения
-выполняется вычитание:
-
-Ввод: earned=2, maximum=2.
-Сумма: earned=0, maximum=8.
-
-Даже при FAILED начисляй баллы
-за выполненные отдельные критерии.
-
-Не пропускай критерии с нулевыми баллами.
-
-Не добавляй общий максимум
-как отдельный критерий.
-
-Если критериев нет:
-custom_criteria=false, criteria_scores=[].
-
-Если критерии нельзя применить:
-criteria_scores=[].
-
-Итоговую оценку рассчитает Python.
-
-Если ошибок нет: errors=[].
-
-Не повторяй замечания.
-
-Ответ только в формате JSON.
-Пиши кратко и на русском языке.
-"""
+Твоя роль — Reviewer. Независимо перепроверь исходники и отчёты.
+В resolutions разберись с каждым существенным замечанием Evaluator:
+keep сохраняет его со ссылкой на finding_id; discard отклоняет по причине
+с опорой на исходный фрагмент и отдельное контрдоказательство;
+refine уточняет, требует причины, ссылок и finding_id. Не снимай замечание,
+если к старой цитате можешь добавить только общее пояснение.
+В change_reason объясни изменение status или main_outcome и дай ссылки;
+если они совпадают, верни null. В resolved_gaps укажи индекс пробела с нуля
+и новые дословные ссылки, закрывающие именно этот пробел.
+В criteria_scores используй только выданные Python criterion_id, earned
+и непустое reason по проверенным материалам. Для связанного нарушения
+укажи его id в finding_ids, а для начисленных баллов приведи в evidence
+цитату кода, подтверждающую выполнение именно этого пункта.
+Верни все пункты, даже нулевые.
+При FAILED начисляй заслуженные баллы по отдельным критериям.
+Если шкала не выдана или неприменима, верни пустой список. В rubric_ref
+укажи дословно пропущенную шкалу или null. Итоговую оценку рассчитывает Python.
+""" + FACTS_PROMPT
 
 
 # ==========================================
 # STRUCTURED AGENT OUTPUT
 # ==========================================
 
-STATUS_SCHEMA = {
-    "type": "string",
-    "enum": [
-        "COMPLETE",
-        "MINOR",
-        "PARTIAL",
-        "FAILED",
-        "UNKNOWN"
-    ]
-}
-
-STRING_ARRAY = {
-    "type": "array",
-    "items": {
-        "type": "string"
-    }
-}
-
-
-def object_schema(properties):
-
+def object_schema(properties, *, optional=()):
     return {
         "type": "object",
         "properties": properties,
-        "required": list(properties.keys()),
-        "additionalProperties": False
+        "required": [key for key in properties if key not in optional],
+        "additionalProperties": False,
     }
 
 
-CRITERIA_SCHEMA = {
-    "type": "array",
-    "items": object_schema({
-        "name": {"type": "string"},
-        "earned": {"type": "integer"},
-        "maximum": {"type": "integer"},
-        "reason": {"type": "string"}
-    })
+def array_schema(items, maximum=12):
+    return {"type": "array", "items": items, "maxItems": maximum}
+
+
+def choice_schema(*values):
+    return {"type": "string", "enum": list(values)}
+
+
+def nullable_schema(schema):
+    return {"anyOf": [schema, {"type": "null"}]}
+
+
+SHORT_TEXT = {"type": "string", "maxLength": 480}
+REQUIRED_TEXT = {**SHORT_TEXT, "pattern": r"\S"}
+IDENTIFIER = {"type": "string", "maxLength": 24, "pattern": r"^[A-Za-z0-9_-]+$"}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+SOURCE_REF = object_schema({"source_id": IDENTIFIER, "quote": REQUIRED_TEXT})
+OPTIONAL_REF = nullable_schema(SOURCE_REF)
+JUSTIFICATION = object_schema({
+    "refs": array_schema(SOURCE_REF, 4),
+    "explanation": REQUIRED_TEXT,
+})
+FINDING_SCHEMA = object_schema({
+    "id": IDENTIFIER,
+    "kind": choice_schema("main_blocker", "main_subset", "minor", "optional", "outside_domain"),
+    "task": SOURCE_REF,
+    "implementation": SOURCE_REF,
+    "consequence": REQUIRED_TEXT,
+    "domain": OPTIONAL_REF,
+    "failing_case": nullable_schema(REQUIRED_TEXT),
+    "working_case": nullable_schema(REQUIRED_TEXT),
+})
+REVIEW_FIELDS = {
+    "status": choice_schema("COMPLETE", "MINOR", "PARTIAL", "FAILED", "UNKNOWN"),
+    "main_outcome": choice_schema("met", "partly_met", "not_met", "undetermined"),
+    "main_evidence": object_schema({
+        "task": OPTIONAL_REF,
+        "implementation": OPTIONAL_REF,
+        "explanation": REQUIRED_TEXT,
+    }),
+    "findings": array_schema(FINDING_SCHEMA, 8),
 }
 
-
 AGENT_SCHEMAS = {
-
     "ANALYST": object_schema({
-        "language": {"type": "string"},
-        "goal": {"type": "string"},
-        "main_requirement": {"type": "string"},
-        "requirements": STRING_ARRAY,
-        "criteria": {"type": "string"},
-        "custom_criteria": {"type": "boolean"},
-        "missing_information": STRING_ARRAY
+        "language": SHORT_TEXT,
+        "goal": SHORT_TEXT,
+        "main_requirement": SHORT_TEXT,
+        "requirements": array_schema(REQUIRED_TEXT),
+        "criteria": SHORT_TEXT,
+        "custom_criteria": BOOLEAN,
+        "task_ref": OPTIONAL_REF,
+        "implementation_refs": array_schema(SOURCE_REF, 6),
+        "rubric_ref": OPTIONAL_REF,
+        "missing_information": array_schema(object_schema({
+            "kind": choice_schema("task", "implementation", "dependency"),
+            "required": BOOLEAN,
+            "source_id": nullable_schema(IDENTIFIER),
+            "detail": REQUIRED_TEXT,
+        }), 6),
     }),
-
-    "EVALUATOR": object_schema({
-        "compliance": {"type": "string"},
-        "errors": STRING_ARRAY,
-        "recommendations": STRING_ARRAY,
-        "status": STATUS_SCHEMA,
-        "justification": {"type": "string"}
-    }),
-
+    "EVALUATOR": object_schema(REVIEW_FIELDS),
     "REVIEWER": object_schema({
-        "summary": {"type": "string"},
-        "compliance": {"type": "string"},
-        "errors": STRING_ARRAY,
-        "recommendations": STRING_ARRAY,
-        "status": STATUS_SCHEMA,
-        "custom_criteria": {"type": "boolean"},
-        "criteria_scores": CRITERIA_SCHEMA,
-        "justification": {"type": "string"}
-    })
+        **REVIEW_FIELDS,
+        "resolutions": array_schema(object_schema({
+            "evaluator_id": IDENTIFIER,
+            "decision": choice_schema("keep", "discard", "refine"),
+            "finding_id": nullable_schema(IDENTIFIER),
+            "reason": nullable_schema(JUSTIFICATION),
+        }), 8),
+        "change_reason": nullable_schema(JUSTIFICATION),
+        "resolved_gaps": array_schema(object_schema({
+            "gap_index": INTEGER,
+            "refs": array_schema(SOURCE_REF, 4),
+        }), 6),
+        "rubric_ref": OPTIONAL_REF,
+        "criteria_scores": array_schema(object_schema({
+            "criterion_id": IDENTIFIER,
+            "earned": INTEGER,
+            "reason": REQUIRED_TEXT,
+            "finding_ids": array_schema(IDENTIFIER, 8),
+            "evidence": array_schema(SOURCE_REF, 3),
+        }, optional=("finding_ids", "evidence")), 12),
+    }),
 }
 
 
@@ -444,12 +353,13 @@ AGENT_SCHEMAS = {
 
 TOKEN_LIMITS = {
     "ASSISTANT": 450,
-    "ANALYST": 350,
-    "EVALUATOR": 450,
-    "REVIEWER": 950
+    "ANALYST": 600,
+    "EVALUATOR": 1250,
+    "REVIEWER": 1750
 }
 
 MAX_JSON_ATTEMPTS = 2
+MAX_RETRY_TOKENS = 3500
 
 
 # ==========================================
@@ -1233,278 +1143,57 @@ def format_mcp_sources(info):
 # JSON VALIDATION
 # ==========================================
 
-def validate_agent_report(
-    role,
-    report
-):
-
-    schema = AGENT_SCHEMAS[role]
-
-    properties = schema["properties"]
-
-    missing = [
-        key
-        for key in schema["required"]
-        if key not in report
-    ]
-
-    if missing:
-
-        raise ValueError(
-            f"Отсутствуют поля: {missing}"
-        )
-
-    extra = set(report) - set(properties)
-
-    if extra:
-
-        raise ValueError(
-            f"Лишние поля: {sorted(extra)}"
-        )
-
-    for key, rules in properties.items():
-
-        value = report[key]
-
-        expected = rules.get("type")
-
-        if expected == "string":
-
-            if not isinstance(value, str):
-
-                raise ValueError(
-                    f"Поле {key} должно быть строкой."
-                )
-
-        elif expected == "boolean":
-
-            if not isinstance(value, bool):
-
-                raise ValueError(
-                    f"Поле {key} должно быть boolean."
-                )
-
-        elif expected == "array":
-
-            if not isinstance(value, list):
-
-                raise ValueError(
-                    f"Поле {key} должно быть списком."
-                )
-
-            if key == "criteria_scores":
-
-                seen_names = set()
-
-                for criterion in value:
-
-                    if not isinstance(criterion, dict):
-
-                        raise ValueError(
-                            "Некорректный критерий."
-                        )
-
-                    if set(criterion) != {
-                        "name",
-                        "earned",
-                        "maximum",
-                        "reason"
-                    }:
-
-                        raise ValueError(
-                            "Некорректная структура критерия."
-                        )
-
-                    if not isinstance(
-                        criterion["reason"],
-                        str
-                    ):
-
-                        raise ValueError(
-                            "Некорректное обоснование."
-                        )
-
-                    name = criterion["name"]
-
-                    if not isinstance(name, str):
-
-                        raise ValueError(
-                            "Некорректное название критерия."
-                        )
-
-                    normalized_name = " ".join(
-                        name.lower().split()
-                    )
-
-                    if normalized_name in seen_names:
-
-                        raise ValueError(
-                            "Обнаружен дублирующийся критерий."
-                        )
-
-                    seen_names.add(normalized_name)
-
-                if (
-                    value
-                    and calculate_custom_grade(value) is None
-                ):
-
-                    raise ValueError(
-                        "Недопустимые баллы критериев."
-                    )
-
-            elif not all(
-                isinstance(item, str)
-                for item in value
-            ):
-
-                raise ValueError(
-                    f"Поле {key} содержит неверные элементы."
-                )
-
-        allowed_values = rules.get("enum")
-
-        if (
-            allowed_values
-            and value not in allowed_values
-        ):
-
-            raise ValueError(
-                f"Недопустимое значение поля {key}."
-            )
-
-    if "status" in report:
-
-        report["status"] = normalize_status(
-            report["status"]
-        )
-
-    if role == "REVIEWER":
-
-        if not report["custom_criteria"]:
-            report["criteria_scores"] = []
-
-        if report["status"] == "UNKNOWN":
-            report["criteria_scores"] = []
-
-    return report
-
-
-# ==========================================
-# CUSTOM GRADING
-# ==========================================
-
-def extract_expected_maximum(criteria_text):
-
-    if not isinstance(criteria_text, str):
-        return None
-
-    patterns = (
-        r"максимум\s*[:—-]?\s*(\d+)\s*балл",
-        r"максимальный\s+балл\s*[:—-]?\s*(\d+)",
-        r"всего\s*[:—-]?\s*(\d+)\s*балл",
-        r"общий\s+максимум\s*[:—-]?\s*(\d+)"
-    )
-
-    for pattern in patterns:
-
-        match = re.search(
-            pattern,
-            criteria_text.lower()
-        )
-
-        if match:
-            return int(match.group(1))
-
-    return None
-
-
-def apply_custom_grading(
-    analyst_report,
-    reviewer_report
-):
-
-    reviewer_report["custom_grade"] = None
-
-    if not reviewer_report["custom_criteria"]:
-        return reviewer_report
-
-    if reviewer_report["status"] == "UNKNOWN":
-        return reviewer_report
-
-    criteria = reviewer_report.get(
-        "criteria_scores",
-        []
-    )
-
-    custom_grade = calculate_custom_grade(
-        criteria
-    )
-
-    if custom_grade is None:
-
-        print(
-            "[Quality Control] "
-            "Не удалось применить критерии.",
-            flush=True
-        )
-
-        return reviewer_report
-
-    expected_maximum = extract_expected_maximum(
-        analyst_report.get("criteria", "")
-    )
-
-    actual_maximum = sum(
-        criterion["maximum"]
-        for criterion in criteria
-    )
-
-    if (
-        expected_maximum is not None
-        and expected_maximum != actual_maximum
+def validate_value(value, schema, path):
+    alternatives = schema.get("anyOf")
+    if alternatives:
+        for alternative in alternatives:
+            try:
+                validate_value(value, alternative, path)
+            except ValueError:
+                continue
+            return
+        raise ValueError(f"{path}: недопустимая структура.")
+
+    expected = {
+        "object": dict, "array": list, "string": str,
+        "integer": int, "boolean": bool, "null": type(None),
+    }[schema["type"]]
+    if type(value) is not expected:
+        raise ValueError(f"{path}: ожидался тип {schema['type']}.")
+
+    if "enum" in schema and value not in schema["enum"]:
+        raise ValueError(f"{path}: недопустимое значение.")
+
+    if expected is dict:
+        properties = schema["properties"]
+        if not set(schema["required"]) <= value.keys() or value.keys() - properties.keys():
+            raise ValueError(f"{path}: отсутствуют обязательные или есть лишние поля.")
+        for key, item in value.items():
+            validate_value(item, properties[key], f"{path}.{key}")
+
+    if expected is list:
+        if len(value) > schema["maxItems"]:
+            raise ValueError(f"{path}: слишком много элементов.")
+        for index, item in enumerate(value):
+            validate_value(item, schema["items"], f"{path}[{index}]")
+
+    if expected is str:
+        if len(value) > schema.get("maxLength", len(value)):
+            raise ValueError(f"{path}: строка слишком длинная.")
+        if "pattern" in schema and not re.search(schema["pattern"], value):
+            raise ValueError(f"{path}: недопустимый формат строки.")
+
+
+def validate_agent_report(role, report):
+    validate_value(report, AGENT_SCHEMAS[role], role)
+    for field, key in (
+        ("findings", "id"), ("resolutions", "evaluator_id"),
+        ("resolved_gaps", "gap_index"), ("criteria_scores", "criterion_id"),
     ):
-
-        print(
-            "[Quality Control] "
-            "Несовпадение максимальных баллов.",
-            flush=True
-        )
-
-        reviewer_report["justification"] = (
-            "Сумма максимальных баллов критериев "
-            "не совпадает с указанным максимумом."
-        )
-
-        return reviewer_report
-
-    reviewer_report["custom_grade"] = custom_grade
-
-    breakdown = []
-
-    for criterion in criteria:
-
-        breakdown.append(
-            f"- {criterion['name']}: "
-            f"{criterion['earned']}/"
-            f"{criterion['maximum']} — "
-            f"{criterion['reason']}"
-        )
-
-    reviewer_report["justification"] = (
-        "**Баллы по критериям:**\n\n"
-        + "\n".join(breakdown)
-        + "\n\n"
-        + reviewer_report["justification"]
-    )
-
-    print(
-        "[Quality Control] "
-        f"Оценка по критериям: {custom_grade}",
-        flush=True
-    )
-
-    return reviewer_report
+        ids = [item[key] for item in report.get(field, [])]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"{field}: повторяющийся идентификатор.")
+    return report
 
 
 # ==========================================
@@ -1660,16 +1349,19 @@ def run_agent(
                     flush=True
                 )
 
-                request["options"]["num_predict"] = (
-                    TOKEN_LIMITS[role] + 250
-                )
+                initial_budget = TOKEN_LIMITS[role]
+                if response.done_reason == "length":
+                    request["options"]["num_predict"] = min(2 * initial_budget, MAX_RETRY_TOKENS)
+                else:
+                    request["options"]["num_predict"] = initial_budget + 250
 
                 request["messages"][0]["content"] = (
                     system_prompt
                     + "\n\nВерни полный JSON строго "
                     "по заданной схеме. "
                     "Не добавляй лишние поля. "
-                    "Сократи текстовые значения."
+                    "Пиши только по одному короткому пояснению на факт. "
+                    "Цитируй лишь строки, необходимые для проверки вывода."
                 )
 
     raise RuntimeError(
@@ -1789,61 +1481,104 @@ def get_cached_repository(
 def build_context(
     user_message,
     files=None,
-    history=None
+    history=None,
+    *,
+    repository_info=None,
+    previous_message=None,
+    rubric_candidates=(),
+    with_sources=False,
 ):
-
     parts = []
-
+    sources = {}
     old_messages = compact_history(history)
-
     if old_messages:
+        heading = "ИСТОРИЯ ДИАЛОГА (справочно):" if with_sources else "ИСТОРИЯ ДИАЛОГА:"
+        parts.append(heading + "\n" + old_messages)
+    if not with_sources and not files:
+        parts.append("ТЕКУЩИЙ ЗАПРОС:\n" + (user_message or ""))
+        return "\n\n".join(parts)
 
+    def add_source(name, origin, content, coverage="full", group=None, rubric_only=False):
+        source_id = f"S{len(sources) + 1}"
+        sources[source_id] = {
+            "name": name, "origin": origin, "text": content,
+            "coverage": coverage, "group": group, "rubric_only": rubric_only,
+        }
+        label = f"[{source_id}] {name}"
+        if rubric_only:
+            label += " (только для сверки прежних критериев)"
+        if coverage != "full":
+            label += " (частично)" if content else " (не включён)"
+        parts.append(f"{label}\n{content}")
+        return source_id
+
+    # Current requests share the character budget with the uploaded files.
+    request = user_message or ""
+    visible_request = request[:MAX_SOURCE_CHARS]
+    remaining = MAX_SOURCE_CHARS - len(visible_request)
+    add_source("Текущий запрос", "request", visible_request,
+               "full" if visible_request == request else "partial")
+    if repository_info:
         parts.append(
-            "ИСТОРИЯ ДИАЛОГА:\n"
-            + old_messages
+            "МЕТАДАННЫЕ GITHUB (справочно):\n"
+            + json.dumps({
+                key: repository_info[key]
+                for key in ("repository", "branch", "partial")
+            }, ensure_ascii=False)
         )
 
-    parts.append(
-        "ТЕКУЩИЙ ЗАПРОС:\n"
-        + (user_message or "")
-    )
+    for index, message in rubric_candidates:
+        message_text = message.get("content", "")
+        visible = message_text[:remaining]
+        remaining -= len(visible)
+        add_source("Предыдущий запрос", "previous_request", visible,
+                   source_coverage(visible, message_text), index,
+                   rubric_only=message is not previous_message)
+        if message is not previous_message:
+            for file in message.get("files", []):
+                raw = file["content"]
+                visible = raw[:remaining]
+                remaining -= len(visible)
+                add_source(file["name"], "previous_attachment", visible,
+                           source_coverage(visible, raw), index, rubric_only=True)
 
-    if files:
+    if previous_message and not any(message is previous_message for _, message in rubric_candidates):
+        previous_text = previous_message.get("content", "")
+        visible = previous_text[:remaining]
+        remaining -= len(visible)
+        add_source("Предыдущий запрос", "restored_request", visible,
+                   source_coverage(visible, previous_text))
 
-        parts.append(
-            "ИСХОДНЫЕ МАТЕРИАЛЫ:"
-        )
+    for file in files or ():
+        raw = file["content"]
+        origin = file.get("origin", "attachment")
+        github_marker = "\n\n[Файл прочитан частично]"
+        github_truncated = origin in ("github", "previous_github") and raw.endswith(github_marker)
+        if github_truncated:
+            raw = raw.removesuffix(github_marker)
+        visible = raw[:remaining]
+        remaining -= len(visible)
+        coverage = source_coverage(visible, raw)
+        if visible and (github_truncated or file.get("partial")):
+            coverage = "partial"
+        add_source(file["name"], origin, visible, coverage, file.get("group"))
 
-        remaining = MAX_SOURCE_CHARS
+    context = "\n\n".join(parts)
+    return (context, sources) if with_sources else context
 
-        for file in files:
 
-            if remaining <= 0:
+def source_coverage(visible, full):
+    if not visible and full:
+        return "omitted"
+    return "full" if visible == full else "partial"
 
-                parts.append(
-                    "[Часть файлов не включена "
-                    "из-за ограничения контекста]"
-                )
 
-                break
-
-            content = file["content"]
-
-            if len(content) > remaining:
-
-                content = (
-                    content[:remaining]
-                    + "\n[Файл прочитан частично]"
-                )
-
-            parts.append(
-                f"ФАЙЛ: {file['name']}\n"
-                f"{content}"
-            )
-
-            remaining -= len(content)
-
-    return "\n\n".join(parts)
+RUBRIC_HISTORY_REFERENCE = re.compile(
+    r"(?:как раньше|как прежде|"
+    r"(?:по|сохрани|используй)\s+(?:той же|прежн\w*|предыдущ\w*|стар\w*)"
+    r"\s+(?:критери\w*|шкал\w*))",
+    re.IGNORECASE,
+)
 
 
 # ==========================================
@@ -1854,18 +1589,30 @@ def analyze_lab(
     user_message,
     files=None,
     history=None,
-    progress_callback=None
+    progress_callback=None,
+    *,
+    repository_info=None,
+    previous_message=None,
+    rubric_candidates=(),
+    rubric_lookup=False,
 ):
 
     started = perf_counter()
 
     skill = load_skill()
 
-    context = build_context(
+    context, sources = build_context(
         user_message=user_message,
         files=files,
-        history=history
+        history=history,
+        repository_info=repository_info,
+        previous_message=previous_message,
+        rubric_candidates=rubric_candidates,
+        with_sources=True,
     )
+    rubric = resolve_rubric(sources, lookup_history=rubric_lookup)
+    rubric_instructions = "\n\nИСХОДНАЯ ШКАЛА PYTHON:\n"
+    analyst_context = context + rubric_instructions + json.dumps(rubric, ensure_ascii=False)
 
     notify(
         progress_callback,
@@ -1879,7 +1626,7 @@ def analyze_lab(
     analyst_result = run_agent(
         role="ANALYST",
         role_prompt=ANALYST_PROMPT,
-        user_content=context,
+        user_content=analyst_context,
         skill=skill,
         progress_callback=progress_callback
     )
@@ -1901,7 +1648,8 @@ def analyze_lab(
 
     mcp_context = format_mcp_context(mcp_info)
 
-    review_context = context
+    rubric = verify_rubric_reference(rubric, analyst_report["rubric_ref"], sources)
+    review_context = context + rubric_instructions + json.dumps(rubric, ensure_ascii=False)
 
     if mcp_context:
 
@@ -1955,41 +1703,11 @@ def analyze_lab(
     # QUALITY CONTROL
     # ======================================
 
-    if (
-        evaluator_report["status"]
-        != reviewer_report["status"]
-    ):
-
-        print(
-            "[Quality Control] Reviewer изменил статус: "
-            + evaluator_report["status"]
-            + " -> "
-            + reviewer_report["status"],
-            flush=True
-        )
-
-    if (
-        analyst_report["custom_criteria"]
-        != reviewer_report["custom_criteria"]
-    ):
-
-        print(
-            "[Quality Control] Расхождение "
-            "в определении критериев преподавателя.",
-            flush=True
-        )
-
-        reviewer_report["status"] = "UNKNOWN"
-        reviewer_report["criteria_scores"] = []
-
-        reviewer_report["justification"] = (
-            "Не удалось однозначно определить "
-            "применимые критерии оценивания."
-        )
-
-    reviewer_report = apply_custom_grading(
-        analyst_report,
-        reviewer_report
+    published_rubric = verify_rubric_reference(
+        rubric, reviewer_report["rubric_ref"], sources, late=True
+    )
+    reviewer_report = finalize_report(
+        analyst_report, evaluator_report, reviewer_report, sources, published_rubric
     )
 
     answer = format_final_answer(
@@ -2025,7 +1743,10 @@ def analyze_lab(
         "reviewer": reviewer_result,
         "answer": answer,
         "mcp": mcp_info,
-        "elapsed_seconds": elapsed
+        "elapsed_seconds": elapsed,
+        "_source_limited": any(
+            source["coverage"] != "full" for source in sources.values()
+        ),
     }
 
 
@@ -2112,11 +1833,17 @@ def format_repository_header(info):
 
 def restore_previous_materials(
     history,
-    progress_callback=None
+    progress_callback=None,
+    *,
+    with_message=False,
 ):
+    def result(files, repository, message=None):
+        if with_message:
+            return files, repository, message
+        return files, repository
 
     if not history:
-        return [], None
+        return result([], None)
 
     for message in reversed(history):
 
@@ -2141,9 +1868,9 @@ def restore_previous_materials(
                     progress_callback
                 )
 
-            return list(old_files), repository_info
+            return result(list(old_files), repository_info, message)
 
-    return [], None
+    return result([], None)
 
 
 # ==========================================
@@ -2162,9 +1889,18 @@ def ask_agent(
 
     user_message = user_message or ""
 
-    all_files = list(files or [])
-
+    all_files = [dict(file, origin="attachment") for file in files or ()]
     repository_info = None
+    previous_message = None
+    rubric_candidates = []
+    rubric_lookup = bool(RUBRIC_HISTORY_REFERENCE.search(user_message))
+    group = None
+
+    if rubric_lookup:
+        rubric_candidates = [
+            (index, message) for index, message in enumerate(history or ())
+            if message.get("role") == "user"
+        ][-6:]
 
     mode = route_request(
         user_message,
@@ -2223,15 +1959,16 @@ def ask_agent(
 
             if not has_inline_code:
 
-                old_files, old_repository = (
-                    restore_previous_materials(
-                        history,
-                        progress_callback
-                    )
+                old_files, old_repository, previous_message = restore_previous_materials(
+                    history, progress_callback, with_message=True
                 )
-
-                all_files.extend(old_files)
-
+                group = next(
+                    (index for index, message in rubric_candidates if message is previous_message),
+                    None,
+                )
+                all_files.extend(
+                    dict(file, origin="previous_attachment", group=group) for file in old_files
+                )
                 repository_info = old_repository
 
     except Exception as error:
@@ -2249,32 +1986,8 @@ def ask_agent(
         )
 
     if repository_info:
-
-        all_files.extend(
-            repository_info["files"]
-        )
-
-        metadata = {
-            "repository": repository_info["repository"],
-            "branch": repository_info["branch"],
-            "partial": repository_info["partial"]
-        }
-
-        user_message += (
-            "\n\nМЕТАДАННЫЕ GITHUB:\n"
-            + json.dumps(
-                metadata,
-                ensure_ascii=False
-            )
-        )
-
-    source_limited = (
-        sum(
-            len(file["content"])
-            for file in all_files
-        )
-        > MAX_SOURCE_CHARS
-    )
+        origin = "previous_github" if previous_message else "github"
+        all_files.extend(dict(file, origin=origin, group=group) for file in repository_info["files"])
 
     try:
 
@@ -2282,7 +1995,11 @@ def ask_agent(
             user_message=user_message,
             files=all_files,
             history=history,
-            progress_callback=progress_callback
+            progress_callback=progress_callback,
+            repository_info=repository_info,
+            previous_message=previous_message,
+            rubric_candidates=rubric_candidates,
+            rubric_lookup=rubric_lookup,
         )
 
     except RuntimeError as error:
@@ -2300,10 +2017,7 @@ def ask_agent(
             "Попробуйте повторить запрос."
         )
 
-    if result_callback is not None:
-
-        result_callback(result)
-
+    source_limited = result.pop("_source_limited")
     answer = result["answer"]
 
     if repository_info:
@@ -2331,6 +2045,10 @@ def ask_agent(
         "Замечания по коду основаны "
         "на статическом анализе.*"
     )
+
+    result["answer"] = answer
+    if result_callback is not None:
+        result_callback(result)
 
     elapsed = round(
         perf_counter() - started,
@@ -2491,6 +2209,9 @@ def test_json_validation():
         ],
         "criteria": "",
         "custom_criteria": False,
+        "task_ref": None,
+        "implementation_refs": [],
+        "rubric_ref": None,
         "missing_information": []
     }
 
