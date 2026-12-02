@@ -60,7 +60,7 @@ SKILL_PATH = (
 
 client = Client(
     host="http://127.0.0.1:11434",
-    timeout=300
+    timeout=900
 )
 KEEP_ALIVE = "30m"
 
@@ -1273,7 +1273,7 @@ def run_agent(
         "keep_alive": KEEP_ALIVE,
         "options": {
             "temperature": 0.0,
-            "num_ctx": 8192,
+            "num_ctx": 4096,
             "num_predict": TOKEN_LIMITS[role]
         }
     }
