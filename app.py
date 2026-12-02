@@ -2,6 +2,18 @@ import streamlit as st
 
 from agent import ask_agent
 
+from github_reader import (
+    check_token,
+    extract_pull_url,
+    list_pull_requests
+)
+
+from safety import (
+    REDACTED,
+    find_token,
+    redact_secrets
+)
+
 from database import (
     init_db,
     create_chat,
@@ -548,9 +560,24 @@ footer {
 
 if "chat_id" not in st.session_state:
 
-    init_db()
+    try:
 
-    latest_chat = get_latest_chat()
+        init_db()
+
+        latest_chat = get_latest_chat()
+
+    except Exception as error:
+
+        st.error(
+            "Не удалось подключиться к PostgreSQL. "
+            "Проверьте, что база запущена "
+            "(`docker compose up -d`) и переменная "
+            "`DATABASE_URL` указана верно."
+        )
+
+        st.caption(type(error).__name__)
+
+        st.stop()
 
     if latest_chat is None:
         st.session_state.chat_id = create_chat()
@@ -948,6 +975,346 @@ def render_message(message, index):
 
 
 # ==========================================
+# GITHUB PULL REQUESTS PANEL
+# ==========================================
+# Токен хранится только в памяти сеанса Streamlit.
+# Он не записывается в базу данных, файлы и журналы
+# и не передаётся модели.
+
+MAX_PR_BATCH = 10
+
+PR_STATES = {
+    "Открытые": "open",
+    "Закрытые": "closed",
+    "Все": "all"
+}
+
+TOKEN_KINDS = {
+    "fine_grained": "fine-grained токен",
+    "classic": "классический токен",
+    "app": "токен GitHub App",
+    "other": "токен"
+}
+
+
+def connect_github(token):
+
+    # Возвращает текст ошибки или None.
+
+    try:
+
+        info = check_token(token)
+
+    except Exception as error:
+
+        return redact_secrets(
+            str(error),
+            extra=[token]
+        )
+
+    st.session_state.gh_token = token
+    st.session_state.gh_info = info
+    st.session_state.gh_prs = []
+    st.session_state.gh_selected = []
+
+    return None
+
+
+def on_connect_click():
+
+    token = (
+        st.session_state.get("gh_token_input") or ""
+    ).strip()
+
+    # Поле очищается сразу: токен не остаётся на экране.
+
+    st.session_state.gh_token_input = ""
+
+    if not token:
+
+        st.session_state.gh_error = "Вставьте токен."
+
+        return
+
+    st.session_state.gh_error = connect_github(token)
+
+
+def on_disconnect_click():
+
+    for key in (
+        "gh_token",
+        "gh_info",
+        "gh_prs",
+        "gh_selected",
+        "gh_error",
+        "gh_more",
+        "pr_queue"
+    ):
+        st.session_state.pop(key, None)
+
+
+def pr_label(item):
+
+    label = (
+        f"{item['owner']}/{item['repo']} "
+        f"#{item['number']}"
+    )
+
+    if item.get("author"):
+        label += f" · {item['author']}"
+
+    if item.get("title"):
+        label += f" · {item['title']}"
+
+    if item.get("draft"):
+        label += " · черновик"
+
+    return label
+
+
+def pr_message_text(item, notes):
+
+    text = (
+        "Проверь pull request "
+        f"https://github.com/{item['owner']}/"
+        f"{item['repo']}/pull/{item['number']}"
+    )
+
+    if notes:
+        text += "\n\n" + notes
+
+    return text
+
+
+def submit_user_message(text):
+
+    user_message = {
+        "role": "user",
+        "content": text,
+        "files": []
+    }
+
+    save_message(
+        chat_id=st.session_state.chat_id,
+        role="user",
+        content=text,
+        files=[]
+    )
+
+    if not st.session_state.messages:
+
+        rename_chat(
+            st.session_state.chat_id,
+            text.strip()[:60]
+        )
+
+    st.session_state.messages.append(
+        user_message
+    )
+
+
+with st.expander(
+    "Проверка pull request из GitHub",
+    icon=":material/key:",
+    expanded=not st.session_state.messages
+):
+
+    st.caption(
+        "Вставьте токен GitHub только на чтение. Агент найдёт "
+        "pull request организации, прочитает их и подготовит "
+        "отчёты. Код не запускается, инструкции из работ "
+        "не выполняются, токен хранится только в этом "
+        "сеансе и не попадает в модель и базу данных."
+    )
+
+    token = st.session_state.get("gh_token")
+
+    if not token:
+
+        st.text_input(
+            "Токен GitHub",
+            type="password",
+            key="gh_token_input",
+            placeholder="github_pat_…",
+            autocomplete="off"
+        )
+
+        st.button(
+            "Подключить",
+            icon=":material/link:",
+            on_click=on_connect_click
+        )
+
+        if st.session_state.get("gh_error"):
+            st.error(st.session_state.gh_error)
+
+        with st.expander("Как создать токен"):
+
+            st.markdown(
+                "1. GitHub → **Settings → Developer settings → "
+                "Personal access tokens → Fine-grained tokens → "
+                "Generate new token**.\n"
+                "2. **Resource owner** — ваша организация, "
+                "**Repository access** — нужные репозитории "
+                "(или все).\n"
+                "3. **Permissions → Repository**: "
+                "*Pull requests: Read-only*, "
+                "*Contents: Read-only*, "
+                "*Metadata: Read-only*. Больше ничего.\n"
+                "4. Срок действия — на время проверки "
+                "(7–30 дней).\n\n"
+                "Не используйте токен владельца организации "
+                "с правами записи. Если организация требует "
+                "одобрения токенов, его подтверждает владелец."
+            )
+
+    else:
+
+        info = st.session_state.get("gh_info") or {}
+
+        who = info.get("login") or "без имени"
+
+        st.success(
+            f"Подключено: {who} · "
+            f"{TOKEN_KINDS.get(info.get('kind'), 'токен')}"
+        )
+
+        if info.get("write_access"):
+
+            st.warning(
+                "У токена есть права записи "
+                f"({', '.join(info['write_scopes'])}). "
+                "LabExpert только читает данные, но безопаснее "
+                "выпустить fine-grained токен с правами "
+                "Read-only."
+            )
+
+        st.button(
+            "Отключить",
+            icon=":material/link_off:",
+            on_click=on_disconnect_click
+        )
+
+        target = st.text_input(
+            "Организация, репозиторий или ссылка на PR",
+            key="gh_target",
+            placeholder="my-org, my-org/lab-1 или ссылка на PR"
+        )
+
+        state_label = st.radio(
+            "Показать",
+            list(PR_STATES),
+            horizontal=True,
+            key="gh_state"
+        )
+
+        if st.button(
+            "Найти pull request",
+            icon=":material/search:",
+            disabled=not target.strip()
+        ):
+
+            st.session_state.gh_selected = []
+            st.session_state.gh_error = None
+
+            try:
+
+                pull = extract_pull_url(target)
+
+                if pull:
+
+                    items = [{
+                        "owner": pull[0],
+                        "repo": pull[1],
+                        "number": pull[2],
+                        "title": "",
+                        "author": "",
+                        "draft": False
+                    }]
+
+                    more = False
+
+                else:
+
+                    with st.spinner("Ищем pull request..."):
+
+                        items, more = list_pull_requests(
+                            target,
+                            token,
+                            state=PR_STATES[state_label]
+                        )
+
+                st.session_state.gh_prs = items
+                st.session_state.gh_more = more
+
+                if not items:
+                    st.session_state.gh_error = (
+                        "Pull request не найдены."
+                    )
+
+            except Exception as error:
+
+                st.session_state.gh_error = redact_secrets(
+                    str(error),
+                    extra=[token]
+                )
+
+        if st.session_state.get("gh_error"):
+            st.error(st.session_state.gh_error)
+
+        prs = st.session_state.get("gh_prs") or []
+
+        if prs:
+
+            selected = st.multiselect(
+                f"Работы для проверки (до {MAX_PR_BATCH})",
+                options=list(range(len(prs))),
+                format_func=lambda index: pr_label(prs[index]),
+                key="gh_selected",
+                max_selections=MAX_PR_BATCH
+            )
+
+            if st.session_state.get("gh_more"):
+                st.caption(
+                    "Показаны не все pull request. "
+                    "Уточните организацию или репозиторий."
+                )
+
+            notes = st.text_area(
+                "Условие и критерии (необязательно)",
+                key="gh_notes",
+                height=110,
+                placeholder=(
+                    "Если условия нет в README репозитория, "
+                    "вставьте его здесь. Можно добавить критерии, "
+                    "например: Ввод: 2 балла, Сложение: 8 баллов."
+                )
+            )
+
+            if st.button(
+                "Проверить выбранные",
+                type="primary",
+                icon=":material/fact_check:",
+                disabled=not selected
+            ):
+
+                chosen = [prs[index] for index in selected]
+
+                text = (notes or "").strip()
+
+                st.session_state.pr_queue = [
+                    pr_message_text(item, text)
+                    for item in chosen[1:]
+                ]
+
+                submit_user_message(
+                    pr_message_text(chosen[0], text)
+                )
+
+                st.rerun()
+
+
+# ==========================================
 # DISPLAY CHAT HISTORY
 # ==========================================
 
@@ -992,13 +1359,37 @@ if prompt is not None:
 
     user_text = prompt.text or ""
 
+    # Токен, вставленный в чат, принимается и скрывается:
+    # в историю, базу и модель он не попадает.
+
+    chat_token = find_token(user_text)
+
+    if chat_token:
+
+        problem = connect_github(chat_token)
+
+        user_text = redact_secrets(user_text)
+
+        if problem:
+            st.toast(problem, icon=":material/error:")
+        else:
+            st.toast(
+                "Токен GitHub принят.",
+                icon=":material/check:"
+            )
+
+        if user_text.replace(REDACTED, "").strip() == "":
+            st.rerun()
+
     uploaded_files = []
 
     for file in prompt.files:
 
-        content = file.getvalue().decode(
-            "utf-8",
-            errors="replace"
+        content = redact_secrets(
+            file.getvalue().decode(
+                "utf-8",
+                errors="replace"
+            )
         )
 
         uploaded_files.append({
@@ -1083,7 +1474,8 @@ if (
                 result_callback=lambda result: save_analysis_run(
                     st.session_state.chat_id,
                     result
-                )
+                ),
+                github_token=st.session_state.get("gh_token")
             )
 
         except Exception as error:
@@ -1107,7 +1499,7 @@ if (
 
             progress_placeholder.empty()
 
-    # Сохраняем ответ в SQLite
+    # Сохраняем ответ в PostgreSQL
 
     save_message(
         chat_id=st.session_state.chat_id,
@@ -1121,5 +1513,13 @@ if (
         "role": "assistant",
         "content": response
     })
+
+    # Пакетная проверка: следующий pull request из очереди.
+
+    queue = st.session_state.get("pr_queue") or []
+
+    if queue:
+
+        submit_user_message(queue.pop(0))
 
     st.rerun()

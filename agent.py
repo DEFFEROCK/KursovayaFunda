@@ -9,7 +9,21 @@ from ollama import Client
 
 from github_reader import (
     extract_github_url,
-    read_github_from_message
+    extract_pull_url,
+    read_github_from_message,
+    read_pull_request
+)
+
+from safety import (
+    REVIEW_CAPABILITIES,
+    clean_text as strip_hidden_text,
+    data_block,
+    format_security_notice,
+    new_nonce,
+    redact_secrets,
+    safe_name,
+    scan_materials,
+    security_prompt
 )
 
 from mcp_client import run_mcp_tool
@@ -19,17 +33,19 @@ from quality_control import (
     format_final_answer,
     finalize_report,
     resolve_rubric,
-    verify_rubric_reference
+    verify_rubric_reference,
+    escape_markdown,
+    withheld
 )
 
 
 # ==========================================
 # LABEXPERT | GRAPE TEAM
-# VERSION 1.6.4
-# QUALITY & PERFORMANCE EDITION
+# VERSION 1.7.0
+# QUALITY & SECURITY EDITION
 # ==========================================
 
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 MODEL = "qwen3:8b"
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -43,10 +59,9 @@ SKILL_PATH = (
 )
 
 client = Client(
-    host="http://localhost:11434",
+    host="http://127.0.0.1:11434",
     timeout=300
 )
-
 KEEP_ALIVE = "30m"
 
 CACHE_TTL = 300
@@ -1205,7 +1220,8 @@ def run_agent(
     role_prompt,
     user_content,
     skill,
-    progress_callback=None
+    progress_callback=None,
+    nonce=None
 ):
 
     notify(
@@ -1235,6 +1251,12 @@ def run_agent(
             + role_prompt
         )
 
+        if nonce:
+
+            system_prompt += (
+                "\n\n" + security_prompt(nonce)
+            )
+
     request = {
         "model": MODEL,
         "messages": [
@@ -1255,6 +1277,17 @@ def run_agent(
             "num_predict": TOKEN_LIMITS[role]
         }
     }
+
+    # В режиме проверки у модели нет инструментов: ей нечего
+    # вызывать, даже если материалы работы потребуют этого.
+
+    if (
+        "tools" in request
+        or REVIEW_CAPABILITIES["model_tools"]
+    ):
+        raise RuntimeError(
+            "Инструменты модели в режиме проверки запрещены."
+        )
 
     structured = role in AGENT_SCHEMAS
 
@@ -1408,10 +1441,98 @@ def compact_history(history=None):
 # GITHUB CACHE
 # ==========================================
 
-def get_cached_repository(
-    user_message,
+PR_CACHE = {}
+
+
+def token_fingerprint(token):
+
+    # Кеш разделяется по токену: данные приватного PR не должны
+    # попадать в сеанс с другим токеном. Сам токен не хранится.
+
+    if not token:
+        return "public"
+
+    import hashlib
+
+    return hashlib.sha256(
+        token.encode("utf-8")
+    ).hexdigest()[:12]
+
+
+def get_cached_pull_request(
+    pull,
+    token=None,
     progress_callback=None
 ):
+
+    owner, repo, number = pull
+
+    key = (
+        f"{owner}/{repo}#{number}".lower()
+        + ":" + token_fingerprint(token)
+    )
+
+    cached = PR_CACHE.get(key)
+
+    if (
+        cached
+        and monotonic() - cached["timestamp"] < CACHE_TTL
+    ):
+
+        notify(
+            progress_callback,
+            "[GitHub] Используем кеш pull request."
+        )
+
+        return cached["data"]
+
+    notify(
+        progress_callback,
+        "[GitHub] Загружаем pull request..."
+    )
+
+    data = read_pull_request(
+        owner,
+        repo,
+        number,
+        token
+    )
+
+    if (
+        key not in PR_CACHE
+        and len(PR_CACHE) >= MAX_CACHE_SIZE
+    ):
+
+        PR_CACHE.pop(
+            min(
+                PR_CACHE,
+                key=lambda item: PR_CACHE[item]["timestamp"]
+            )
+        )
+
+    PR_CACHE[key] = {
+        "timestamp": monotonic(),
+        "data": data
+    }
+
+    return data
+
+
+def get_cached_repository(
+    user_message,
+    progress_callback=None,
+    token=None
+):
+
+    pull = extract_pull_url(user_message)
+
+    if pull:
+
+        return get_cached_pull_request(
+            pull,
+            token,
+            progress_callback
+        )
 
     repository = extract_github_url(
         user_message
@@ -1446,9 +1567,18 @@ def get_cached_repository(
         "[GitHub] Загружаем репозиторий..."
     )
 
-    data = read_github_from_message(
-        user_message
-    )
+    if token:
+
+        data = read_github_from_message(
+            user_message,
+            token=token
+        )
+
+    else:
+
+        data = read_github_from_message(
+            user_message
+        )
 
     if data:
 
@@ -1487,13 +1617,21 @@ def build_context(
     previous_message=None,
     rubric_candidates=(),
     with_sources=False,
+    nonce=None,
 ):
     parts = []
     sources = {}
+
+    def block(label, content):
+        # С nonce данные изолируются в блок с неугадываемой границей.
+        if nonce:
+            return data_block(label, content, nonce)
+        return f"{label}\n{content}"
+
     old_messages = compact_history(history)
     if old_messages:
         heading = "ИСТОРИЯ ДИАЛОГА (справочно):" if with_sources else "ИСТОРИЯ ДИАЛОГА:"
-        parts.append(heading + "\n" + old_messages)
+        parts.append(block(heading, old_messages))
     if not with_sources and not files:
         parts.append("ТЕКУЩИЙ ЗАПРОС:\n" + (user_message or ""))
         return "\n\n".join(parts)
@@ -1509,7 +1647,7 @@ def build_context(
             label += " (только для сверки прежних критериев)"
         if coverage != "full":
             label += " (частично)" if content else " (не включён)"
-        parts.append(f"{label}\n{content}")
+        parts.append(block(label, content))
         return source_id
 
     # Current requests share the character budget with the uploaded files.
@@ -1519,13 +1657,13 @@ def build_context(
     add_source("Текущий запрос", "request", visible_request,
                "full" if visible_request == request else "partial")
     if repository_info:
-        parts.append(
-            "МЕТАДАННЫЕ GITHUB (справочно):\n"
-            + json.dumps({
+        parts.append(block(
+            "МЕТАДАННЫЕ GITHUB (справочно):",
+            json.dumps({
                 key: repository_info[key]
                 for key in ("repository", "branch", "partial")
             }, ensure_ascii=False)
-        )
+        ))
 
     for index, message in rubric_candidates:
         message_text = message.get("content", "")
@@ -1595,11 +1733,40 @@ def analyze_lab(
     previous_message=None,
     rubric_candidates=(),
     rubric_lookup=False,
+    secrets_to_hide=(),
 ):
 
     started = perf_counter()
 
     skill = load_skill()
+
+    # ======================================
+    # UNTRUSTED CONTENT
+    # ======================================
+    # Поиск попыток управлять агентом идёт по исходным
+    # материалам. Затем текст очищается от скрытых символов
+    # и токенов, и дальше агенты видят только очищенные данные.
+
+    security_flags = scan_materials(user_message, files)
+
+    nonce = new_nonce()
+
+    def prepare(text):
+
+        text, _ = strip_hidden_text(text)
+
+        return redact_secrets(text, extra=secrets_to_hide)
+
+    user_message = prepare(user_message)
+
+    files = [
+        dict(
+            file,
+            name=safe_name(file.get("name", "")),
+            content=prepare(file.get("content", ""))
+        )
+        for file in files or ()
+    ]
 
     context, sources = build_context(
         user_message=user_message,
@@ -1609,6 +1776,7 @@ def analyze_lab(
         previous_message=previous_message,
         rubric_candidates=rubric_candidates,
         with_sources=True,
+        nonce=nonce,
     )
     rubric = resolve_rubric(sources, lookup_history=rubric_lookup)
     rubric_instructions = "\n\nИСХОДНАЯ ШКАЛА PYTHON:\n"
@@ -1628,7 +1796,8 @@ def analyze_lab(
         role_prompt=ANALYST_PROMPT,
         user_content=analyst_context,
         skill=skill,
-        progress_callback=progress_callback
+        progress_callback=progress_callback,
+        nonce=nonce
     )
 
     analyst_report = parse_agent_json(
@@ -1653,8 +1822,10 @@ def analyze_lab(
 
     if mcp_context:
 
-        review_context += (
-            "\n\n" + mcp_context
+        review_context += "\n\n" + data_block(
+            "СПРАВКА MCP (внешние данные, справочно):",
+            mcp_context,
+            nonce
         )
 
     # ======================================
@@ -1666,11 +1837,12 @@ def analyze_lab(
         role_prompt=EVALUATOR_PROMPT,
         user_content=(
             review_context
-            + "\n\nANALYST:\n"
-            + analyst_result
+            + "\n\n"
+            + data_block("ANALYST:", analyst_result, nonce)
         ),
         skill=skill,
-        progress_callback=progress_callback
+        progress_callback=progress_callback,
+        nonce=nonce
     )
 
     evaluator_report = parse_agent_json(
@@ -1686,13 +1858,14 @@ def analyze_lab(
         role_prompt=REVIEWER_PROMPT,
         user_content=(
             review_context
-            + "\n\nANALYST:\n"
-            + analyst_result
-            + "\n\nEVALUATOR:\n"
-            + evaluator_result
+            + "\n\n"
+            + data_block("ANALYST:", analyst_result, nonce)
+            + "\n\n"
+            + data_block("EVALUATOR:", evaluator_result, nonce)
         ),
         skill=skill,
-        progress_callback=progress_callback
+        progress_callback=progress_callback,
+        nonce=nonce
     )
 
     reviewer_report = parse_agent_json(
@@ -1706,12 +1879,24 @@ def analyze_lab(
     published_rubric = verify_rubric_reference(
         rubric, reviewer_report["rubric_ref"], sources, late=True
     )
+    extra_reasons = []
+
+    if security_flags:
+
+        extra_reasons.append(withheld(
+            "injection_suspected",
+            "В материалах обнаружены попытки внедрения "
+            "инструкций. Оценка не выставлена."
+        ))
+
     reviewer_report = finalize_report(
-        analyst_report, evaluator_report, reviewer_report, sources, published_rubric
+        analyst_report, evaluator_report, reviewer_report, sources, published_rubric,
+        extra_reasons=extra_reasons
     )
 
-    answer = format_final_answer(
-        reviewer_report
+    answer = (
+        format_security_notice(security_flags)
+        + format_final_answer(reviewer_report)
     )
 
     reviewer_result = json.dumps(
@@ -1743,6 +1928,7 @@ def analyze_lab(
         "reviewer": reviewer_result,
         "answer": answer,
         "mcp": mcp_info,
+        "security_flags": security_flags,
         "elapsed_seconds": elapsed,
         "_source_limited": any(
             source["coverage"] != "full" for source in sources.values()
@@ -1805,6 +1991,11 @@ def format_repository_header(info):
     url = info["url"]
     branch = info["branch"]
 
+    pull = info.get("pull_request")
+
+    if pull:
+        return format_pull_request_header(info)
+
     header = (
         "### Репозиторий GitHub\n\n"
         f"**Репозиторий:** [{name}]({url})\n\n"
@@ -1827,6 +2018,56 @@ def format_repository_header(info):
     return header + "\n---\n\n"
 
 
+def format_pull_request_header(info):
+
+    pull = info["pull_request"]
+
+    state = "merged" if pull["merged"] else pull["state"]
+
+    if pull["draft"]:
+        state += ", draft"
+
+    if pull["from_fork"]:
+        state += ", из форка"
+
+    header = (
+        "### Pull request GitHub\n\n"
+        f"**Репозиторий:** [{escape_markdown(info['repository'])}]"
+        f"({info['url']})\n\n"
+        f"**PR #{pull['number']}:** "
+        f"{escape_markdown(pull['title'])}\n\n"
+        f"**Автор:** {escape_markdown(pull['author'])} · "
+        f"**Состояние:** {escape_markdown(state)}\n\n"
+        f"**Изменено файлов:** {pull['changed_files']} "
+        f"(+{pull['additions']} / −{pull['deletions']})\n\n"
+        f"**Загружено файлов:** {len(info['files'])}\n\n"
+    )
+
+    for file in info["files"]:
+
+        header += f"- `{safe_name(file['name'])}`\n"
+
+    if pull["skipped"]:
+
+        header += (
+            "\n> Не загружены: "
+            + ", ".join(
+                escape_markdown(name)
+                for name in pull["skipped"]
+            )
+            + ".\n"
+        )
+
+    if info["partial"]:
+
+        header += (
+            "\n> Pull request загружен частично. "
+            "Проверка ограничена полученными материалами.\n"
+        )
+
+    return header + "\n---\n\n"
+
+
 # ==========================================
 # RESTORE PREVIOUS MATERIALS
 # ==========================================
@@ -1836,6 +2077,7 @@ def restore_previous_materials(
     progress_callback=None,
     *,
     with_message=False,
+    token=None,
 ):
     def result(files, repository, message=None):
         if with_message:
@@ -1853,8 +2095,9 @@ def restore_previous_materials(
         old_text = message.get("content", "")
         old_files = message.get("files", [])
 
-        has_repository = extract_github_url(
-            old_text
+        has_repository = (
+            extract_pull_url(old_text)
+            or extract_github_url(old_text)
         )
 
         if old_files or has_repository:
@@ -1863,9 +2106,17 @@ def restore_previous_materials(
 
             if has_repository:
 
-                repository_info = get_cached_repository(
-                    old_text,
-                    progress_callback
+                repository_info = (
+                    get_cached_repository(
+                        old_text,
+                        progress_callback,
+                        token=token
+                    )
+                    if token
+                    else get_cached_repository(
+                        old_text,
+                        progress_callback
+                    )
                 )
 
             return result(list(old_files), repository_info, message)
@@ -1882,12 +2133,18 @@ def ask_agent(
     files=None,
     history=None,
     progress_callback=None,
-    result_callback=None
+    result_callback=None,
+    github_token=None
 ):
 
     started = perf_counter()
 
     user_message = user_message or ""
+
+    # Токен нужен только для чтения GitHub. Он не входит
+    # в запросы к модели, отчёт, историю и базу данных.
+
+    secrets_to_hide = (github_token,) if github_token else ()
 
     all_files = [dict(file, origin="attachment") for file in files or ()]
     repository_info = None
@@ -1935,9 +2192,17 @@ def ask_agent(
 
     try:
 
-        repository_info = get_cached_repository(
-            user_message,
-            progress_callback
+        repository_info = (
+            get_cached_repository(
+                user_message,
+                progress_callback,
+                token=github_token
+            )
+            if github_token
+            else get_cached_repository(
+                user_message,
+                progress_callback
+            )
         )
 
         if (
@@ -1960,7 +2225,8 @@ def ask_agent(
             if not has_inline_code:
 
                 old_files, old_repository, previous_message = restore_previous_materials(
-                    history, progress_callback, with_message=True
+                    history, progress_callback, with_message=True,
+                    **({"token": github_token} if github_token else {})
                 )
                 group = next(
                     (index for index, message in rubric_candidates if message is previous_message),
@@ -1978,11 +2244,16 @@ def ask_agent(
             flush=True
         )
 
+        reason = redact_secrets(
+            str(error),
+            extra=secrets_to_hide
+        )
+
         return (
             "**Не удалось загрузить репозиторий GitHub.**"
-            f"\n\nПричина: {error}\n\n"
-            "Проверьте ссылку, подключение к интернету "
-            "и доступность репозитория."
+            f"\n\nПричина: {escape_markdown(reason)}\n\n"
+            "Проверьте ссылку, подключение к интернету, "
+            "доступность репозитория и права токена."
         )
 
     if repository_info:
@@ -2000,6 +2271,7 @@ def ask_agent(
             previous_message=previous_message,
             rubric_candidates=rubric_candidates,
             rubric_lookup=rubric_lookup,
+            secrets_to_hide=secrets_to_hide,
         )
 
     except RuntimeError as error:
@@ -2045,6 +2317,8 @@ def ask_agent(
         "Замечания по коду основаны "
         "на статическом анализе.*"
     )
+
+    answer = redact_secrets(answer, extra=secrets_to_hide)
 
     result["answer"] = answer
     if result_callback is not None:

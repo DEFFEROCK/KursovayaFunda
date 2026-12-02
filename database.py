@@ -1,19 +1,65 @@
-import sqlite3
+import os
 import json
 
-from pathlib import Path
 from contextlib import contextmanager
+
+import psycopg
+
+from psycopg import sql
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 
 # ==========================================
 # LABEXPERT | GRAPE TEAM
 # DATABASE MODULE
-# VERSION 1.5
+# VERSION 1.6 (PostgreSQL)
 # ==========================================
 
-BASE_DIR = Path(__file__).resolve().parent
+# Строка подключения берётся из переменной окружения.
+# Формат: postgresql://пользователь:пароль@хост:порт/база
 
-DB_PATH = BASE_DIR / "labexpert.db"
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://labexpert:labexpert@localhost:5432/labexpert"
+)
+
+CONNECT_TIMEOUT = 15
+
+# Имя схемы для изолированных тестов.
+# В обычной работе None — используется схема public.
+
+_SCHEMA = None
+
+
+# ==========================================
+# DATA CLEANING
+# ==========================================
+
+def clean(value):
+
+    # PostgreSQL не принимает символ NUL ни в TEXT,
+    # ни в JSONB, а в студенческих файлах он возможен.
+
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+
+    if isinstance(value, list):
+        return [clean(item) for item in value]
+
+    if isinstance(value, dict):
+        return {
+            clean(key): clean(item)
+            for key, item in value.items()
+        }
+
+    return value
 
 
 # ==========================================
@@ -23,32 +69,30 @@ DB_PATH = BASE_DIR / "labexpert.db"
 @contextmanager
 def get_connection():
 
-    connection = sqlite3.connect(
-        DB_PATH,
-        timeout=15
+    options = (
+        f"-c search_path={_SCHEMA}"
+        if _SCHEMA
+        else None
     )
 
-    connection.row_factory = sqlite3.Row
+    kwargs = {
+        "row_factory": dict_row,
+        "connect_timeout": CONNECT_TIMEOUT
+    }
 
-    try:
+    if options:
+        kwargs["options"] = options
 
-        connection.execute(
-            "PRAGMA foreign_keys = ON"
-        )
+    # Контекстный менеджер psycopg сам делает commit
+    # при успехе, rollback при исключении и закрывает
+    # соединение.
+
+    with psycopg.connect(
+        DATABASE_URL,
+        **kwargs
+    ) as connection:
 
         yield connection
-
-        connection.commit()
-
-    except Exception:
-
-        connection.rollback()
-
-        raise
-
-    finally:
-
-        connection.close()
 
 
 # ==========================================
@@ -59,52 +103,51 @@ def init_db():
 
     with get_connection() as connection:
 
-        connection.execute(
-            "PRAGMA journal_mode = WAL"
-        )
-
-        connection.executescript("""
+        connection.execute("""
             CREATE TABLE IF NOT EXISTS chats (
 
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGINT GENERATED ALWAYS AS IDENTITY
+                    PRIMARY KEY,
 
                 title TEXT NOT NULL DEFAULT 'Новый чат',
 
-                created_at TEXT NOT NULL
-                    DEFAULT CURRENT_TIMESTAMP,
+                created_at TIMESTAMPTZ NOT NULL
+                    DEFAULT now(),
 
-                updated_at TEXT NOT NULL
-                    DEFAULT CURRENT_TIMESTAMP
+                updated_at TIMESTAMPTZ NOT NULL
+                    DEFAULT now()
             );
 
 
             CREATE TABLE IF NOT EXISTS messages (
 
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGINT GENERATED ALWAYS AS IDENTITY
+                    PRIMARY KEY,
 
-                chat_id INTEGER NOT NULL,
+                chat_id BIGINT NOT NULL
+                    REFERENCES chats(id)
+                    ON DELETE CASCADE,
 
                 role TEXT NOT NULL
-                    CHECK(role IN ('user', 'assistant')),
+                    CHECK (role IN ('user', 'assistant')),
 
                 content TEXT NOT NULL DEFAULT '',
 
-                files_json TEXT NOT NULL DEFAULT '[]',
+                files JSONB NOT NULL DEFAULT '[]'::jsonb,
 
-                created_at TEXT NOT NULL
-                    DEFAULT CURRENT_TIMESTAMP,
-
-                FOREIGN KEY (chat_id)
-                    REFERENCES chats(id)
-                    ON DELETE CASCADE
+                created_at TIMESTAMPTZ NOT NULL
+                    DEFAULT now()
             );
 
 
             CREATE TABLE IF NOT EXISTS analysis_runs (
 
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGINT GENERATED ALWAYS AS IDENTITY
+                    PRIMARY KEY,
 
-                chat_id INTEGER NOT NULL,
+                chat_id BIGINT NOT NULL
+                    REFERENCES chats(id)
+                    ON DELETE CASCADE,
 
                 model TEXT NOT NULL,
 
@@ -114,16 +157,13 @@ def init_db():
 
                 reviewer TEXT,
 
-                mcp_json TEXT NOT NULL DEFAULT '{}',
+                mcp JSONB NOT NULL DEFAULT '{}'::jsonb,
 
-                elapsed_seconds REAL NOT NULL DEFAULT 0,
+                elapsed_seconds DOUBLE PRECISION NOT NULL
+                    DEFAULT 0,
 
-                created_at TEXT NOT NULL
-                    DEFAULT CURRENT_TIMESTAMP,
-
-                FOREIGN KEY (chat_id)
-                    REFERENCES chats(id)
-                    ON DELETE CASCADE
+                created_at TIMESTAMPTZ NOT NULL
+                    DEFAULT now()
             );
 
 
@@ -133,11 +173,10 @@ def init_db():
 
             CREATE INDEX IF NOT EXISTS idx_runs_chat
                 ON analysis_runs(chat_id, id);
-
         """)
 
     print(
-        "[Database] SQLite инициализирована.",
+        "[Database] PostgreSQL инициализирована.",
         flush=True
     )
 
@@ -150,15 +189,16 @@ def create_chat(title="Новый чат"):
 
     with get_connection() as connection:
 
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO chats (title)
-            VALUES (?)
+            VALUES (%s)
+            RETURNING id
             """,
-            (title,)
-        )
+            (clean(title),)
+        ).fetchone()
 
-        chat_id = cursor.lastrowid
+        chat_id = row["id"]
 
     print(
         f"[Database] Создан чат #{chat_id}",
@@ -180,17 +220,21 @@ def get_chats():
             """
         ).fetchall()
 
-    return [dict(row) for row in rows]
+    return rows
 
 
 def get_latest_chat():
 
-    chats = get_chats()
+    with get_connection() as connection:
 
-    if not chats:
-        return None
-
-    return chats[0]
+        return connection.execute(
+            """
+            SELECT *
+            FROM chats
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            """
+        ).fetchone()
 
 
 def rename_chat(chat_id, title):
@@ -201,12 +245,12 @@ def rename_chat(chat_id, title):
             """
             UPDATE chats
 
-            SET title = ?,
-                updated_at = CURRENT_TIMESTAMP
+            SET title = %s,
+                updated_at = now()
 
-            WHERE id = ?
+            WHERE id = %s
             """,
-            (title[:100], chat_id)
+            (clean(title)[:100], chat_id)
         )
 
 
@@ -217,7 +261,7 @@ def delete_chat(chat_id):
         connection.execute(
             """
             DELETE FROM chats
-            WHERE id = ?
+            WHERE id = %s
             """,
             (chat_id,)
         )
@@ -239,41 +283,38 @@ def save_message(
     files=None
 ):
 
-    files_json = json.dumps(
-        files or [],
-        ensure_ascii=False
-    )
-
     with get_connection() as connection:
 
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO messages (
                 chat_id,
                 role,
                 content,
-                files_json
+                files
             )
 
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
+
+            RETURNING id
             """,
             (
                 chat_id,
                 role,
-                content or "",
-                files_json
+                clean(content or ""),
+                Jsonb(clean(files or []))
             )
-        )
+        ).fetchone()
 
-        message_id = cursor.lastrowid
+        message_id = row["id"]
 
         connection.execute(
             """
             UPDATE chats
 
-            SET updated_at = CURRENT_TIMESTAMP
+            SET updated_at = now()
 
-            WHERE id = ?
+            WHERE id = %s
             """,
             (chat_id,)
         )
@@ -296,30 +337,25 @@ def load_messages(chat_id):
             SELECT
                 role,
                 content,
-                files_json
+                files
 
             FROM messages
 
-            WHERE chat_id = ?
+            WHERE chat_id = %s
 
             ORDER BY id ASC
             """,
             (chat_id,)
         ).fetchall()
 
-    messages = []
-
-    for row in rows:
-
-        messages.append({
+    return [
+        {
             "role": row["role"],
             "content": row["content"],
-            "files": json.loads(
-                row["files_json"]
-            )
-        })
-
-    return messages
+            "files": row["files"]
+        }
+        for row in rows
+    ]
 
 
 # ==========================================
@@ -331,14 +367,9 @@ def save_analysis_run(
     result
 ):
 
-    mcp_json = json.dumps(
-        result.get("mcp") or {},
-        ensure_ascii=False
-    )
-
     with get_connection() as connection:
 
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO analysis_runs (
                 chat_id,
@@ -346,24 +377,26 @@ def save_analysis_run(
                 analyst,
                 evaluator,
                 reviewer,
-                mcp_json,
+                mcp,
                 elapsed_seconds
             )
 
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+
+            RETURNING id
             """,
             (
                 chat_id,
-                result.get("model", "unknown"),
-                result.get("analyst", ""),
-                result.get("evaluator", ""),
-                result.get("reviewer", ""),
-                mcp_json,
+                clean(result.get("model", "unknown")),
+                clean(result.get("analyst", "")),
+                clean(result.get("evaluator", "")),
+                clean(result.get("reviewer", "")),
+                Jsonb(clean(result.get("mcp") or {})),
                 result.get("elapsed_seconds", 0)
             )
-        )
+        ).fetchone()
 
-        run_id = cursor.lastrowid
+        run_id = row["id"]
 
     print(
         f"[Database] Результат проверки "
@@ -382,25 +415,13 @@ def get_analysis_runs(chat_id):
             """
             SELECT *
             FROM analysis_runs
-            WHERE chat_id = ?
+            WHERE chat_id = %s
             ORDER BY id DESC
             """,
             (chat_id,)
         ).fetchall()
 
-    results = []
-
-    for row in rows:
-
-        result = dict(row)
-
-        result["mcp"] = json.loads(
-            result.pop("mcp_json")
-        )
-
-        results.append(result)
-
-    return results
+    return rows
 
 
 # ==========================================
@@ -411,31 +432,30 @@ def get_statistics():
 
     with get_connection() as connection:
 
-        chats = connection.execute(
-            "SELECT COUNT(*) FROM chats"
-        ).fetchone()[0]
-
-        messages = connection.execute(
-            "SELECT COUNT(*) FROM messages"
-        ).fetchone()[0]
-
-        runs = connection.execute(
-            "SELECT COUNT(*) FROM analysis_runs"
-        ).fetchone()[0]
-
-        average_time = connection.execute(
+        row = connection.execute(
             """
-            SELECT AVG(elapsed_seconds)
-            FROM analysis_runs
+            SELECT
+                (SELECT COUNT(*) FROM chats)
+                    AS chats,
+
+                (SELECT COUNT(*) FROM messages)
+                    AS messages,
+
+                (SELECT COUNT(*) FROM analysis_runs)
+                    AS runs,
+
+                (SELECT AVG(elapsed_seconds)
+                    FROM analysis_runs)
+                    AS average_time
             """
-        ).fetchone()[0]
+        ).fetchone()
 
     return {
-        "chats": chats,
-        "messages": messages,
-        "analysis_runs": runs,
+        "chats": row["chats"],
+        "messages": row["messages"],
+        "analysis_runs": row["runs"],
         "average_analysis_seconds": round(
-            average_time or 0,
+            row["average_time"] or 0,
             2
         )
     }
@@ -447,19 +467,33 @@ def get_statistics():
 
 if __name__ == "__main__":
 
-    from tempfile import TemporaryDirectory
+    from uuid import uuid4
 
     print("=" * 50)
     print("LABEXPERT — DATABASE TEST")
-    print("GRAPE TEAM | V1.5")
+    print("GRAPE TEAM | V1.6 (PostgreSQL)")
     print("=" * 50)
 
-    # Тестируем отдельную временную базу,
-    # не затрагивая реальные диалоги.
+    # Тест идёт в отдельной временной схеме,
+    # реальные диалоги в схеме public не затрагиваются.
 
-    with TemporaryDirectory() as directory:
+    test_schema = f"labexpert_test_{uuid4().hex[:12]}"
 
-        DB_PATH = Path(directory) / "test.db"
+    with psycopg.connect(
+        DATABASE_URL,
+        connect_timeout=CONNECT_TIMEOUT,
+        autocommit=True
+    ) as admin:
+
+        admin.execute(
+            sql.SQL("CREATE SCHEMA {}").format(
+                sql.Identifier(test_schema)
+            )
+        )
+
+    _SCHEMA = test_schema
+
+    try:
 
         init_db()
 
@@ -517,7 +551,8 @@ if __name__ == "__main__":
             json.dumps(
                 runs,
                 ensure_ascii=False,
-                indent=2
+                indent=2,
+                default=str
             )
         )
 
@@ -568,3 +603,19 @@ if __name__ == "__main__":
         print("\n" + "=" * 50)
         print("[Database] ALL TESTS PASSED")
         print("=" * 50)
+
+    finally:
+
+        _SCHEMA = None
+
+        with psycopg.connect(
+            DATABASE_URL,
+            connect_timeout=CONNECT_TIMEOUT,
+            autocommit=True
+        ) as admin:
+
+            admin.execute(
+                sql.SQL("DROP SCHEMA {} CASCADE").format(
+                    sql.Identifier(test_schema)
+                )
+            )

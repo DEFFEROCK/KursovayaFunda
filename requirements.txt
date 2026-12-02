@@ -22,7 +22,7 @@ MarkupSafe==3.0.4
 mcp==2.3.0
 mcp-types==2.3.0
 narwhals==2.29.0
-numpy==2.5.5
+numpy==2.4.6
 ollama==0.6.3
 openai==3.60.0
 opentelemetry-api==1.45.2
@@ -30,6 +30,8 @@ packaging==26.4
 pandas==3.1.1
 pillow==13.0.0
 protobuf==7.36.2
+psycopg==3.3.2
+psycopg-binary==3.3.2
 pyarrow==26.0.1
 pycparser==3.12
 pydantic==2.14.4

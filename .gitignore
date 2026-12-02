@@ -16,16 +16,10 @@ __pycache__/
 *.pem
 *.key
 
-# Databases
-*.db
-*.sqlite
-*.sqlite3
-*.db-wal
-*.db-shm
-*.sqlite-wal
-*.sqlite-shm
-*.sqlite3-wal
-*.sqlite3-shm
+# Databases (локальные файлы и дампы)
+*.dump
+*.sql.gz
+pgdata/
 
 # Backups and temporary files
 *_backup.py

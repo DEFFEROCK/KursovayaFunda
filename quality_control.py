@@ -1217,11 +1217,13 @@ def score_rubric(criteria, scores, findings, sources):
     return rows, None
 
 
-def finalize_report(analyst, evaluator, reviewer, sources, rubric):
+def finalize_report(analyst, evaluator, reviewer, sources, rubric, extra_reasons=()):
     status, decisions, conflict, findings = choose_status(evaluator, reviewer, sources)
     reasons = check_materials(
         analyst, evaluator, reviewer, sources, outcome_confirmed=status != "UNKNOWN"
     )
+    # Причины, заданные вызывающим кодом, например подозрение на внедрение инструкций.
+    reasons.extend(extra_reasons)
     if conflict and (not reasons or evaluator["status"] != reviewer["status"]):
         reasons.append(withheld(
             "unresolved_conflict", "Агенты не согласовали вывод по основному требованию или его источники."

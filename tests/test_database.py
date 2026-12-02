@@ -1,24 +1,59 @@
 import json
+import os
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
+
+import psycopg
+from psycopg import sql
 
 import database
 
+# Для тестов можно указать отдельную базу через TEST_DATABASE_URL.
+# Каждый тест работает в собственной временной схеме,
+# основные данные в схеме public не затрагиваются.
 
+TEST_URL = os.getenv("TEST_DATABASE_URL", database.DATABASE_URL)
+
+
+def postgres_available():
+    try:
+        with psycopg.connect(TEST_URL, connect_timeout=3):
+            return True
+    except psycopg.Error:
+        return False
+
+
+@unittest.skipUnless(
+    postgres_available(),
+    "PostgreSQL недоступен: проверьте DATABASE_URL или TEST_DATABASE_URL"
+)
 class DatabaseTests(unittest.TestCase):
     def setUp(self):
         stack = ExitStack()
         self.addCleanup(stack.close)
-        directory = stack.enter_context(TemporaryDirectory(prefix="labexpert-tests-"))
-        path = Path(directory) / "test.sqlite"
-        stack.enter_context(patch.object(database, "DB_PATH", path))
+
+        schema = f"labexpert_test_{uuid4().hex[:12]}"
+        with psycopg.connect(TEST_URL, autocommit=True) as admin:
+            admin.execute(
+                sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema))
+            )
+
+        def drop_schema():
+            with psycopg.connect(TEST_URL, autocommit=True) as admin:
+                admin.execute(
+                    sql.SQL("DROP SCHEMA {} CASCADE").format(
+                        sql.Identifier(schema)
+                    )
+                )
+
+        self.addCleanup(drop_schema)
+        stack.enter_context(patch.object(database, "DATABASE_URL", TEST_URL))
+        stack.enter_context(patch.object(database, "_SCHEMA", schema))
         stack.enter_context(redirect_stdout(StringIO()))
         database.init_db()
-        self.assertTrue(path.is_file())
 
     def test_round_trip_messages_with_attachments_and_analysis(self):
         chat_id = database.create_chat("Синтетическая лабораторная")
@@ -57,3 +92,25 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(database.get_analysis_runs(removed), [])
         self.assertEqual([chat["id"] for chat in database.get_chats()], [retained])
         self.assertEqual(len(database.load_messages(retained)), 1)
+
+    def test_nul_characters_in_student_files_do_not_break_saving(self):
+        chat_id = database.create_chat("NUL")
+        database.save_message(
+            chat_id, "user", "a\x00b",
+            [{"name": "x.c", "content": "int\x00 main(){}"}],
+        )
+        message = database.load_messages(chat_id)[0]
+        self.assertEqual(message["content"], "ab")
+        self.assertEqual(message["files"][0]["content"], "int main(){}")
+
+    def test_latest_chat_and_statistics(self):
+        self.assertIsNone(database.get_latest_chat())
+        first = database.create_chat("Первый")
+        second = database.create_chat("Второй")
+        database.save_message(first, "user", "Поднимает чат наверх.")
+        self.assertEqual(database.get_latest_chat()["id"], first)
+        database.rename_chat(second, "Переименованный")
+        self.assertEqual(database.get_latest_chat()["id"], second)
+        stats = database.get_statistics()
+        self.assertEqual(stats["chats"], 2)
+        self.assertEqual(stats["messages"], 1)

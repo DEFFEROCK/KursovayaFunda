@@ -7,11 +7,11 @@ LabExpert помогает преподавателю предварительн
 - `app.py` — интерфейс Streamlit, чат, вложения, прогресс и сохранение результатов.
 - `agent.py` — маршрутизация обычных вопросов и лабораторных проверок. В режиме проверки локальная модель Ollama `qwen3:8b` выполняет роли Analyst → Evaluator → Reviewer и выдаёт структурированные отчёты.
 - `quality_control.py` — статусы, подсчёт баллов по критериям преподавателя и форматирование итогового отчёта.
-- `database.py` — локальное хранилище SQLite через `sqlite3`. Схема включает `chats`, `messages` и `analysis_runs`.
+- `database.py` — хранилище PostgreSQL через `psycopg` (строка подключения — переменная `DATABASE_URL`). Схема включает `chats`, `messages` и `analysis_runs`.
 - `github_reader.py` — ограниченная выборка файлов публичного репозитория через GitHub REST API и `requests`.
 - `mcp_client.py` — клиент MCP на Streamable HTTP. В сценарии проверки Microsoft Learn служит источником справки. При недоступности справки проверка продолжается локально.
 
-Стек проекта — Python, Streamlit, Ollama, SQLite, SDK MCP и `requests`. Зависимости закреплены в `requirements.txt`.
+Стек проекта — Python, Streamlit, Ollama, PostgreSQL, SDK MCP и `requests`. Зависимости закреплены в `requirements.txt`.
 
 ## Правила изменений
 
